@@ -91,6 +91,12 @@ class PeppolTestPdfHandler extends ModelePDFFactures
 	public function __construct()
 	{
 	}
+
+	// Abstract in ModelePDFFactures since Dolibarr 24; not used by the tests
+	public function write_file($object, $outputlangs, $srctemplatepath = '', $hidedetails = 0, $hidedesc = 0, $hideref = 0)
+	{
+		return 1;
+	}
 }
 
 /**

@@ -88,7 +88,7 @@ $topic = isset($headers['x-scrada-topic']) ? $headers['x-scrada-topic'] : '';
 $eventId = isset($headers['x-scrada-event-id']) ? $headers['x-scrada-event-id'] : '';
 $companyId = isset($headers['x-scrada-company-id']) ? $headers['x-scrada-company-id'] : '';
 $triggeredAt = isset($headers['x-scrada-triggered-at']) ? $headers['x-scrada-triggered-at'] : '';
-$attempt = isset($headers['x-scrada-attempt']) ? (int)$headers['x-scrada-attempt'] : 1;
+$attempt = isset($headers['x-scrada-attempt']) ? (int) $headers['x-scrada-attempt'] : 1;
 $apiVersion = isset($headers['x-scrada-api-version']) ? $headers['x-scrada-api-version'] : '';
 
 dol_syslog("Peppol webhook - Topic: $topic, Event ID: $eventId, Attempt: $attempt", LOG_INFO);
@@ -222,7 +222,6 @@ function handleInboundDocument($db, $headers, $xml)
 			//TODO create supplier invoice, import XML data, add PDF file
 			//add extrafield value $object->array_options['options_peppol_id'] = $uuid;
 			//update pi->fk_supplier and pi->fk_invoice
-
 		} else {
 			dol_syslog("Peppol webhook - Error saving XML for document $documentId", LOG_ERR);
 			throw new \Exception("Failed to save XML document");
