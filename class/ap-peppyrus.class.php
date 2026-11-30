@@ -589,32 +589,45 @@ class Peppyrus extends PeppolAP
 		foreach ($json->items as $entry) {
 			$pi = new Peppolimport($db);
 			$res = $pi->fetch(0, null, $entry->id);
-			if ($res > 0) {
+			if ($res < 0) {
+				// Database error, not "unknown": skip, so the document is not imported twice (it stays unconfirmed)
+				dol_syslog("Peppyrus::getSupplierInvoicesList could not check whether the document is known: " . $pi->error, LOG_ERR);
+				continue;
+			}
+			if ($res > 0 && (int) $pi->status !== Peppolimport::STATUS_DRAFT) {
 				dol_syslog("Invoice already imported, next");
 				continue;
 			}
-
-			$pi->setValues([
-				"peppolid" => peppolSanitizeIdentifier($entry->id),
-				"senderID" => peppolSanitizeIdentifier($entry->sender),
-				"receiverID" => peppolSanitizeIdentifier($entry->recipient),
-			]);
-			$res = $pi->create($user);
-			if ($res > 0) {
-				$res = $pi->validate($user);
-				dol_syslog("Peppolimport Validate return " . json_encode($res));
-				$resXml = $this->getSupplierInvoice($pi);
-				$resPdf = $this->getSupplierInvoicePdf($pi);
-
-				// Confirm to AP in case of no errors
-				if ($resXml > 0 && $resPdf > 0) {
-					$resConfirm = $this->confirmSupplierInvoice($pi);
-					if ($resConfirm <= 0) {
-						dol_syslog("Peppyrus::getSupplierInvoicesList Error confirming invoice: " . $resConfirm, LOG_WARNING);
-					}
+			if ($res === 0) {
+				$pi->setValues([
+					"peppolid" => peppolSanitizeIdentifier($entry->id),
+					"senderID" => peppolSanitizeIdentifier($entry->sender),
+					"receiverID" => peppolSanitizeIdentifier($entry->recipient),
+				]);
+				$res = $pi->create($user);
+				if ($res <= 0) {
+					dol_syslog("Peppolimport Error : " . json_encode($res));
+					continue;
 				}
-			} else {
-				dol_syslog("Peppolimport Error : " . json_encode($res));
+			}
+			// New, or known but still a draft because its validation failed last time: validate first. A failed
+			// validation stops here: no download and no confirmation, so the document stays at the access point and
+			// is tried again on the next fetch (before, it was confirmed while the import was not complete).
+			$res = $pi->validate($user);
+			dol_syslog("Peppolimport Validate return " . json_encode($res));
+			if ($res <= 0) {
+				dol_syslog("Peppyrus::getSupplierInvoicesList validation of import " . ((int) $pi->id) . " failed: " . $pi->error, LOG_ERR);
+				continue;
+			}
+			$resXml = $this->getSupplierInvoice($pi);
+			$resPdf = $this->getSupplierInvoicePdf($pi);
+
+			// Confirm to AP in case of no errors
+			if ($resXml > 0 && $resPdf > 0) {
+				$resConfirm = $this->confirmSupplierInvoice($pi);
+				if ($resConfirm <= 0) {
+					dol_syslog("Peppyrus::getSupplierInvoicesList Error confirming invoice: " . $resConfirm, LOG_WARNING);
+				}
 			}
 		}
 

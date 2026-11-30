@@ -1338,6 +1338,30 @@ peppolTest('SPEC_022_version_file_and_update_page', function () {
 });
 
 // ---------------------------------------------------------------------------------------------
+// A failed query is not "not found"; checked transactions; a failed validation stops the fetch
+// ---------------------------------------------------------------------------------------------
+
+peppolTest('IMPORT_fetch_failed_query_is_not_not_found', function () {
+	global $db;
+	dol_include_once('/peppolpeppyrus/class/peppolimport.class.php');
+	$pi = new \custom\peppolpeppyrus\Peppolimport($db);
+	checkEquals(0, $pi->fetch(0, null, 'test-unknown-' . bin2hex(random_bytes(6))), 'unknown Peppol id: not found (0)');
+	// A table that does not exist makes the query fail, on every Dolibarr version and without a stand-in database
+	$pi = new \custom\peppolpeppyrus\Peppolimport($db);
+	$pi->table_element = 'peppol_peppolimport_does_not_exist';
+	checkEquals(-1, $pi->fetch(0, null, 'test-x'), 'failed query: error (-1), so the fetch does not import the document again');
+});
+
+peppolTest('IMPORT_fetch_checks_validation_and_transactions', function () {
+	$ap = file_get_contents(dirname(__DIR__) . '/class/ap-peppyrus.class.php');
+	check(strpos($ap, "if (\$res < 0) {\n\t\t\t\t// Database error, not \"unknown\"") !== false, 'a failed lookup must skip the document');
+	check(preg_match('/\\$res = \\$pi->validate\\(\\$user\\);.*?if \\(\\$res <= 0\\) \\{[^}]*continue;/s', $ap) === 1, 'a failed validation must stop before download and confirmation');
+	check(strpos($ap, '(int) $pi->status !== Peppolimport::STATUS_DRAFT') !== false, 'a known draft import must be validated again');
+	$imp = file_get_contents(dirname(__DIR__) . '/class/peppolimport.class.php');
+	check(preg_match('/\\$this->db->(begin|commit|rollback)\\(\\)\\s*;/', $imp) === 0, 'begin, commit and rollback must be checked');
+});
+
+// ---------------------------------------------------------------------------------------------
 // Run
 // ---------------------------------------------------------------------------------------------
 
