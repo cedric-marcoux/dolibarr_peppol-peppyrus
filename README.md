@@ -243,6 +243,17 @@ When ready to go live:
 
 # Changelog
 
+## Version 2.3.2-beta.2 (pre-release, branch dev)
+- Fix: incoming documents can be opened again when the Multicompany module is not used; version 2.3.1 refused them, also to administrators (#28)
+- Fix: the PDF of an incoming document is shown and can be downloaded again, and its files are listed. The files are now kept in the document directory of the module (`documents/peppolpeppyrus`, or `documents/<entity>/peppolpeppyrus`); files of earlier versions (`documents/peppol`) are moved there when the module is activated or an update is finished, or when the document is opened, never overwriting a file (#29)
+- Fix: displaying an incoming document no longer creates a public share link of its PDF; links created by earlier versions are removed when the module is activated or an update is finished (#29)
+- Security: in the web interface, the files of incoming documents are only given to users who have the right to see incoming documents (and, with Multicompany, for the entity they work in), a PDF only when it is a real PDF; finish the update (or deactivate and reactivate the module) so that Dolibarr uses this check (#29)
+- Security: the requests to the Peppyrus API use the module's own HTTPS client (Peppyrus hosts only, no redirects) and the Dolibarr log no longer holds request details or answers of the access point; the confirmation of a received document is now a real PATCH request on every Dolibarr version (before Dolibarr 22 it was sent as a GET). Details will be published in a security advisory with the release (#31)
+- Fix: fetching documents from the access point: a database error is no longer taken for an unknown document (no double import), a document is confirmed to the access point only once completely stored, and a document whose validation or download failed is completed at the next fetch. Documents already stored that the access point still lists as unconfirmed are confirmed (at most 20 per fetch), so that they no longer hide new documents (#32)
+- Fix: on Dolibarr versions that do not return the author of a new record (19 at least), the XML of a received document was written but not indexed and its embedded PDF not extracted; a PDF is only kept when it really is a PDF (#32)
+- Fix: no file of another module (ScanInvoices) is loaded any more (#3)
+- Fix: no more deprecation warning when reading the code lists with PHP 8.4 and later (#33)
+
 ## Version 2.3.2-beta.1 (pre-release, branch dev)
 - New: the payment reference of the Peppol invoice (remittance information, PaymentID) is the one of the PDF and the QR code: the payment reference stored on the invoice when Dolibarr has one, otherwise the Belgian structured communication (+++123/4567/89012+++) when the Dolibarr option INVOICE_PAYMENT_ENABLE_STRUCTURED_COMMUNICATION is on, otherwise the invoice reference as before (#6)
 
