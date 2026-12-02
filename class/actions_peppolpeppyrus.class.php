@@ -537,4 +537,45 @@ class ActionsPeppolpeppyrus
 			return -1;
 		}
 	}
+
+	/**
+	 * document.php: files of incoming documents (modulepart peppolpeppyrus) are only given to users allowed
+	 * to see incoming documents of that entity, PDF files only when they are PDF, never with another type than
+	 * the one of the file (#29).
+	 * Dolibarr itself only checks the module read right for this modulepart.
+	 *
+	 * @param array        $parameters Hook parameters (modulepart, entity, fullpath_original_file...)
+	 * @param object       $object     Not used
+	 * @param string       $action     Not used
+	 * @param HookManager  $hookmanager Hook manager
+	 * @return int                     0 = let Dolibarr continue, -1 = refused
+	 */
+	public function downloadDocument($parameters, &$object, &$action, $hookmanager)
+	{
+		global $user;
+		// Dolibarr also resolves "peppolpeppyrus-<dir>" to a sub-directory of the module documents
+		$modulepart = (string) ($parameters['modulepart'] ?? '');
+		if ($modulepart !== 'peppolpeppyrus' && strpos($modulepart, 'peppolpeppyrus-') !== 0) {
+			return 0;
+		}
+		$entities = array_map('intval', explode(',', getEntity('peppolimport')));
+		$file = (string) ($parameters['fullpath_original_file'] ?? '');
+		$refused = '';
+		if (!peppolUserCanImport($user)) {
+			$refused = 'right';
+		} elseif (!in_array((int) ($parameters['entity'] ?? 0), $entities, true)) {
+			$refused = 'entity';
+		} elseif (GETPOST('type', 'alpha') !== '' && GETPOST('type', 'alpha') !== dol_mimetype($file)) {
+			// document.php would send the file with the type given in the URL
+			$refused = 'type';
+		} elseif (preg_match('/\.pdf$/i', $file) && is_file($file) && file_get_contents($file, false, null, 0, 5) !== '%PDF-') {
+			$refused = 'not a PDF';
+		}
+		if ($refused !== '') {
+			dol_syslog(__METHOD__ . ' incoming document file refused: ' . $refused, LOG_WARNING);
+			$this->errors[] = 'Access refused';
+			return -1;
+		}
+		return 0;
+	}
 }

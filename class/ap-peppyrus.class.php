@@ -41,6 +41,20 @@ class Peppyrus extends PeppolAP
 	}
 
 	/**
+	 * HTTPS request to the Peppyrus API (see peppolApiRequest(): nothing secret in the log).
+	 *
+	 * @param  string   $url     URL of the API
+	 * @param  string   $method  GET, POST or PATCH
+	 * @param  string   $body    Body of a POST
+	 * @param  string[] $headers Headers
+	 * @return array             content, http_code, curl_error_no, curl_error_msg
+	 */
+	protected function apiRequest($url, $method = 'GET', $body = '', array $headers = array())
+	{
+		return peppolApiRequest($url, $method, $body, $headers);
+	}
+
+	/**
 	 * Validate API configuration
 	 *
 	 * @return  int <= 0 if configuration invalid, > 0 if valid
@@ -89,6 +103,10 @@ class Peppyrus extends PeppolAP
 		// Handle by HTTP code according to Peppyrus API documentation
 		switch ($httpCode) {
 			case 200:
+			case 201:
+			case 202:
+			case 204:
+				// Success, with or without content (a confirmation may answer 204 No Content)
 				if (empty($content)) {
 					// Some endpoints return empty content on success (like confirm)
 					return ['success' => true, 'data' => true, 'error_code' => 0, 'error_msg' => ''];
@@ -129,7 +147,7 @@ class Peppyrus extends PeppolAP
 
 			case 422:
 				$errorMsg = $this->parseValidationError($content);
-				dol_syslog("Peppyrus::{$context} Validation error (422): {$errorMsg}", LOG_ERR);
+				dol_syslog("Peppyrus::{$context} Validation error (422)", LOG_ERR);
 				return [
 					'success' => false,
 					'data' => null,
@@ -290,9 +308,9 @@ class Peppyrus extends PeppolAP
 		$headers = [];
 		$headers[] = 'X-Api-Key: ' . $apiKey;
 
-		$result = getURLContent($url, 'GET', '', 1, $headers);
+		$result = $this->apiRequest($url, 'GET', '', $headers);
 
-		dol_syslog("Peppyrus::checkAccessPoint CURL result is " . json_encode($result));
+		dol_syslog("Peppyrus::checkAccessPoint HTTP code " . ($result['http_code'] ?? 0));
 
 		// Use centralized response handler
 		$response = $this->handleApiResponse($result, 'checkAccessPoint');
@@ -406,9 +424,9 @@ class Peppyrus extends PeppolAP
 
 		$body = json_encode($data);
 
-		$result = getURLContent($url, 'POST', $body, 1, $headers);
+		$result = $this->apiRequest($url, 'POST', $body, $headers);
 
-		dol_syslog("Peppyrus::sendToAccessPoint CURL result is " . json_encode($result));
+		dol_syslog("Peppyrus::sendToAccessPoint HTTP code " . ($result['http_code'] ?? 0));
 
 		// Use centralized response handler
 		$response = $this->handleApiResponse($result, 'sendToAccessPoint');
@@ -494,9 +512,9 @@ class Peppyrus extends PeppolAP
 		$headers = [];
 		$headers[] = 'X-Api-Key: ' . $apiKey;
 
-		$result = getURLContent($url, 'GET', '', 1, $headers);
+		$result = $this->apiRequest($url, 'GET', '', $headers);
 
-		dol_syslog("Peppyrus::checkThirdparty CURL result is " . json_encode($result));
+		dol_syslog("Peppyrus::checkThirdparty HTTP code " . ($result['http_code'] ?? 0));
 
 		// Use centralized response handler
 		$response = $this->handleApiResponse($result, 'checkThirdparty');
@@ -556,9 +574,9 @@ class Peppyrus extends PeppolAP
 		$headers = [];
 		$headers[] = 'X-Api-Key: ' . $apiKey;
 
-		$result = getURLContent($url, 'GET', '', 1, $headers);
+		$result = $this->apiRequest($url, 'GET', '', $headers);
 
-		dol_syslog("Peppyrus::getSupplierInvoicesList CURL result is " . json_encode($result));
+		dol_syslog("Peppyrus::getSupplierInvoicesList HTTP code " . ($result['http_code'] ?? 0));
 
 		// Use centralized response handler
 		$response = $this->handleApiResponse($result, 'getSupplierInvoicesList');
@@ -586,35 +604,62 @@ class Peppyrus extends PeppolAP
 		setEventMessages($message, null, 'mesgs');
 
 		// Process each message
+		$lateConfirmations = 0;
+		$lateFailures = 0;
 		foreach ($json->items as $entry) {
-			$pi = new Peppolimport($db);
-			$res = $pi->fetch(0, null, $entry->id);
-			if ($res > 0) {
-				dol_syslog("Invoice already imported, next");
+			if (!is_object($entry) || !isset($entry->id) || peppolSanitizeIdentifier($entry->id) === '') {
 				continue;
 			}
-
-			$pi->setValues([
-				"peppolid" => peppolSanitizeIdentifier($entry->id),
-				"senderID" => peppolSanitizeIdentifier($entry->sender),
-				"receiverID" => peppolSanitizeIdentifier($entry->recipient),
-			]);
-			$res = $pi->create($user);
-			if ($res > 0) {
-				$res = $pi->validate($user);
-				dol_syslog("Peppolimport Validate return " . json_encode($res));
-				$resXml = $this->getSupplierInvoice($pi);
-				$resPdf = $this->getSupplierInvoicePdf($pi);
-
-				// Confirm to AP in case of no errors
-				if ($resXml > 0 && $resPdf > 0) {
+			$peppolid = peppolSanitizeIdentifier($entry->id);
+			$pi = new Peppolimport($db);
+			// Same identifier as the one stored by create()
+			$res = $pi->fetch(0, null, $peppolid);
+			if ($res < 0) {
+				// Database error, not "unknown": skip, the document stays unconfirmed and is not imported twice
+				dol_syslog("Peppyrus::getSupplierInvoicesList could not check whether a document is known", LOG_ERR);
+				continue;
+			}
+			if ($res > 0 && (int) $pi->status !== Peppolimport::STATUS_DRAFT && $pi->filename != '' && is_file($pi->fullFilename())) {
+				// Completely stored but still listed as unconfirmed (its confirmation failed, or was never sent:
+				// before Dolibarr 22 the PATCH request left as a GET): confirm it now, at most 20 per fetch, otherwise
+				// the unconfirmed list fills up and hides new documents (#32). Stops after 5 failures (access point
+				// trouble); a document the access point no longer knows (404) does not count
+				if ($lateConfirmations < 20 && $lateFailures < 5) {
 					$resConfirm = $this->confirmSupplierInvoice($pi);
-					if ($resConfirm <= 0) {
-						dol_syslog("Peppyrus::getSupplierInvoicesList Error confirming invoice: " . $resConfirm, LOG_WARNING);
+					if ($resConfirm > 0) {
+						$lateConfirmations++;
+					} elseif ($resConfirm != -2) {
+						$lateFailures++;
 					}
 				}
-			} else {
-				dol_syslog("Peppolimport Error : " . json_encode($res));
+				continue;
+			}
+			if ($res == 0) {
+				$pi->setValues([
+					"peppolid" => $peppolid,
+					"senderID" => peppolSanitizeIdentifier($entry->sender ?? ''),
+					"receiverID" => peppolSanitizeIdentifier($entry->recipient ?? ''),
+				]);
+				if ($pi->create($user) <= 0) {
+					dol_syslog("Peppyrus::getSupplierInvoicesList the document could not be recorded: " . $pi->error, LOG_ERR);
+					continue;
+				}
+			}
+			// New, or known but not complete (validation or download failed last time). A failed validation stops
+			// here: nothing is downloaded nor confirmed, the document stays at the access point for the next fetch
+			if ((int) $pi->status === Peppolimport::STATUS_DRAFT && $pi->validate($user) <= 0) {
+				dol_syslog("Peppyrus::getSupplierInvoicesList validation of import " . ((int) $pi->id) . " failed: " . $pi->error, LOG_ERR);
+				continue;
+			}
+			$resXml = $this->getSupplierInvoice($pi);
+			$resPdf = $this->getSupplierInvoicePdf($pi);
+
+			// Confirm to the access point only when the document is completely stored
+			if ($resXml > 0 && $resPdf > 0) {
+				$resConfirm = $this->confirmSupplierInvoice($pi);
+				if ($resConfirm <= 0) {
+					dol_syslog("Peppyrus::getSupplierInvoicesList Error confirming invoice: " . $resConfirm, LOG_WARNING);
+				}
 			}
 		}
 
@@ -653,7 +698,7 @@ class Peppyrus extends PeppolAP
 		$headers = [];
 		$headers[] = 'X-Api-Key: ' . $apiKey;
 
-		$result = getURLContent($url, 'GET', '', 1, $headers);
+		$result = $this->apiRequest($url, 'GET', '', $headers);
 
 		dol_syslog("Peppyrus::getSupplierInvoice CURL result code: " . ($result['http_code'] ?? 'unknown'));
 
@@ -752,9 +797,9 @@ class Peppyrus extends PeppolAP
 		$headers = [];
 		$headers[] = 'X-Api-Key: ' . $apiKey;
 
-		$result = getURLContent($url, 'PATCH', '', 1, $headers);
+		$result = $this->apiRequest($url, 'PATCH', '', $headers);
 
-		dol_syslog("Peppyrus::confirmSupplierInvoice CURL result is " . json_encode($result));
+		dol_syslog("Peppyrus::confirmSupplierInvoice HTTP code " . ($result['http_code'] ?? 0));
 
 		// Use centralized response handler
 		$response = $this->handleApiResponse($result, 'confirmSupplierInvoice');
@@ -779,7 +824,7 @@ class Peppyrus extends PeppolAP
 
 		// Log the confirmation action
 		if (function_exists('peppolAddLog')) {
-			peppolAddLog('peppyrus', $pi->fk_invoice, 2, $result['http_code'] ?? 0, $message, json_encode($result));
+			peppolAddLog('peppyrus', $pi->fk_invoice, 2, $result['http_code'] ?? 0, $message, json_encode(array('http_code' => $result['http_code'] ?? 0, 'response' => $result['content'] ?? '')));
 		}
 
 		return $ret;
@@ -839,9 +884,9 @@ class Peppyrus extends PeppolAP
 		$headers = [];
 		$headers[] = 'X-Api-Key: ' . $apiKey;
 
-		$result = getURLContent($url, 'GET', '', 1, $headers);
+		$result = $this->apiRequest($url, 'GET', '', $headers);
 
-		dol_syslog("Peppyrus::getMessageReport CURL result is " . json_encode($result));
+		dol_syslog("Peppyrus::getMessageReport HTTP code " . ($result['http_code'] ?? 0));
 
 		// Use centralized response handler
 		$response = $this->handleApiResponse($result, 'getMessageReport');
@@ -891,9 +936,9 @@ class Peppyrus extends PeppolAP
 		$headers = [];
 		$headers[] = 'X-Api-Key: ' . $apiKey;
 
-		$result = getURLContent($url, 'GET', '', 1, $headers);
+		$result = $this->apiRequest($url, 'GET', '', $headers);
 
-		dol_syslog("Peppyrus::findPeppolIdByVat CURL result is " . json_encode($result));
+		dol_syslog("Peppyrus::findPeppolIdByVat HTTP code " . ($result['http_code'] ?? 0));
 
 		// Use centralized response handler
 		$response = $this->handleApiResponse($result, 'findPeppolIdByVat');
@@ -949,9 +994,9 @@ class Peppyrus extends PeppolAP
 		$headers = [];
 		$headers[] = 'X-Api-Key: ' . $apiKey;
 
-		$result = getURLContent($url, 'GET', '', 1, $headers);
+		$result = $this->apiRequest($url, 'GET', '', $headers);
 
-		dol_syslog("Peppyrus::searchPeppolDirectory CURL result is " . json_encode($result));
+		dol_syslog("Peppyrus::searchPeppolDirectory HTTP code " . ($result['http_code'] ?? 0));
 
 		// Use centralized response handler
 		$response = $this->handleApiResponse($result, 'searchPeppolDirectory');
@@ -989,9 +1034,9 @@ class Peppyrus extends PeppolAP
 		$headers = [];
 		$headers[] = 'X-Api-Key: ' . $apiKey;
 
-		$result = getURLContent($url, 'GET', '', 1, $headers);
+		$result = $this->apiRequest($url, 'GET', '', $headers);
 
-		dol_syslog("Peppyrus::getOrganizationPeppolInfo CURL result is " . json_encode($result));
+		dol_syslog("Peppyrus::getOrganizationPeppolInfo HTTP code " . ($result['http_code'] ?? 0));
 
 		// Use centralized response handler
 		$response = $this->handleApiResponse($result, 'getOrganizationPeppolInfo');

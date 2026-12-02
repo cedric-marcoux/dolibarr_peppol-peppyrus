@@ -91,6 +91,13 @@ class PeppolTestPdfHandler extends ModelePDFFactures
 	public function __construct()
 	{
 	}
+
+	// Abstract in recent Dolibarr versions
+	// phpcs:ignore PEAR.NamingConventions.ValidFunctionName.ScopeNotCamelCaps
+	public function write_file($object, $outputlangs, $srctemplatepath = '', $hidedetails = 0, $hidedesc = 0, $hideref = 0)
+	{
+		return 1;
+	}
 }
 
 /**
@@ -1047,6 +1054,354 @@ peppolTest('SPEC_006_structured_communication_algorithm', function () {
 	}
 });
 
+// ---------------------------------------------------------------------------------------------
+// BUG-028 incoming documents refused without Multicompany (#28)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Record an incoming document in the test transaction.
+ *
+ * @param string $peppolid Peppol message id
+ * @return \custom\peppolpeppyrus\Peppolimport
+ */
+function peppolTestImport($peppolid)
+{
+	global $db;
+	dol_include_once('/peppolpeppyrus/class/peppolimport.class.php');
+	// A real user (other tests replace the global user by stand-ins)
+	$author = new User($db);
+	check($author->fetch(1) > 0, 'user 1 not found');
+	$pi = new \custom\peppolpeppyrus\Peppolimport($db);
+	$pi->peppolid = $peppolid;
+	$pi->senderID = '0208:0000000097';
+	$pi->receiverID = '0208:0000000196';
+	check($pi->create($author) > 0, 'incoming document not created: ' . $pi->error . ' ' . $db->lasterror());
+	return $pi;
+}
+
+peppolTest('BUG_028_incoming_document_opens_without_multicompany', function () {
+	global $db, $conf;
+	$pi = peppolTestImport('test-' . bin2hex(random_bytes(6)));
+	$loaded = new \custom\peppolpeppyrus\Peppolimport($db);
+	check($loaded->fetch($pi->id) > 0, 'incoming document not loaded');
+	check(isset($loaded->fields['entity']), 'entity field removed from the definition');
+	checkEquals((int) $conf->entity, (int) $loaded->entity, 'entity of the loaded document');
+	check(peppolObjectIsInUserEntities($loaded), 'document of the current entity refused by the entity check');
+	$other = clone $loaded;
+	$other->entity = 999;
+	check(!peppolObjectIsInUserEntities($other), 'document of another entity accepted');
+});
+
+// ---------------------------------------------------------------------------------------------
+// BUG-029 documents of incoming invoices (#29)
+// ---------------------------------------------------------------------------------------------
+
+peppolTest('BUG_029_documents_moved_to_module_directory', function () {
+	global $db, $conf;
+	$pi = peppolTestImport('test-' . bin2hex(random_bytes(6)));
+	$pi->ref = 'PIMTEST-' . bin2hex(random_bytes(3));
+	$pi->filename = $pi->peppolid . '.xml';
+	$old = $pi->legacyDocumentDir();
+	$new = \custom\peppolpeppyrus\Peppolimport::documentDir($pi->entity) . '/' . $pi->ref;
+	dol_mkdir($old);
+	file_put_contents($old . '/' . $pi->peppolid . '.xml', '<xml/>');
+	file_put_contents($old . '/' . $pi->peppolid . '.pdf', 'old pdf');
+	file_put_contents($old . '/other-document.xml', 'other');           // another import (old directory shared)
+	dol_mkdir($new);
+	file_put_contents($new . '/' . $pi->peppolid . '.pdf', 'new pdf');  // already there: never overwritten
+	$oldRel = trim(preg_replace('/^' . preg_quote(DOL_DATA_ROOT, '/') . '/', '', $old), '/');
+	$newRel = trim(preg_replace('/^' . preg_quote(DOL_DATA_ROOT, '/') . '/', '', $new), '/');
+	check($db->query("INSERT INTO " . MAIN_DB_PREFIX . "ecm_files (ref, label, share, entity, filepath, filename, src_object_type, src_object_id, fullpath_orig, position, gen_or_uploaded, date_c, fk_user_c) VALUES ('" . $db->escape(md5($pi->ref)) . "', 'x', 'oldpubliclink', " . ((int) $pi->entity) . ", '" . $db->escape($oldRel) . "', '" . $db->escape($pi->peppolid . '.xml') . "', 'peppol_peppolimport', " . ((int) $pi->id) . ", '', 0, 'generated', '" . $db->idate(dol_now()) . "', 1)") !== false, 'test index row not created: ' . $db->lasterror());
+
+	checkEquals($new . '/' . $pi->peppolid . '.xml', $pi->fullFilename(), 'path of the XML after the move');
+	check(is_file($new . '/' . $pi->peppolid . '.xml') && !is_file($old . '/' . $pi->peppolid . '.xml'), 'XML not moved');
+	checkEquals('new pdf', file_get_contents($new . '/' . $pi->peppolid . '.pdf'), 'existing PDF overwritten');
+	check(is_file($old . '/' . $pi->peppolid . '.pdf'), 'PDF that could not be moved must stay');
+	check(is_file($old . '/other-document.xml'), 'file of another import moved');
+	$r = $db->query("SELECT filepath, share FROM " . MAIN_DB_PREFIX . "ecm_files WHERE src_object_type = 'peppol_peppolimport' AND src_object_id = " . ((int) $pi->id));
+	$o = $db->fetch_object($r);
+	checkEquals($newRel, $o ? $o->filepath : null, 'index of the moved file');
+	check($o && $o->share === null, 'public link of the moved file not removed');
+	// Second call: nothing to move, nothing changed
+	checkEquals(0, $pi->moveLegacyDocuments(), 'second move');
+	// Migration of every import, as run when the module is activated or an update finished
+	$pi2 = peppolTestImport('test-' . bin2hex(random_bytes(6)));
+	$old2 = $pi2->legacyDocumentDir();
+	dol_mkdir($old2);
+	file_put_contents($old2 . '/' . $pi2->peppolid . '.xml', '<xml/>');
+	check(\custom\peppolpeppyrus\Peppolimport::migrateLegacyDocuments($db) >= 1, 'migration moved nothing');
+	check(is_file(\custom\peppolpeppyrus\Peppolimport::documentDir($pi2->entity) . '/' . $pi2->ref . '/' . $pi2->peppolid . '.xml'), 'migration did not move the document');
+	check(!is_dir($old2), 'empty old directory not removed');
+
+	// Pages and module use the directory Dolibarr serves (modulepart = module name), no public link
+	$card = file_get_contents(dirname(__DIR__) . '/peppolimport_card.php');
+	check(strpos($card, 'modulepart=peppol&') === false && strpos($card, "showdocuments('peppol',") === false, 'card still uses modulepart peppol');
+	check(strpos($card, 'hashp') === false && strpos($card, '->share') === false, 'card creates a public share link');
+	check(strpos($card, "DOL_DATA_ROOT . '/peppol/'") === false, 'card reads the old directory');
+	$mod = file_get_contents(dirname(__DIR__) . '/core/modules/modPeppolpeppyrus.class.php');
+	check(strpos($mod, '$this->dirs = array("/peppolpeppyrus/temp");') !== false, 'module directory');
+	check(strpos($mod, "SET share = NULL WHERE src_object_type = 'peppol_peppolimport'") !== false && strpos($mod, 'Peppolimport::migrateLegacyDocuments($this->db)') !== false, 'init must remove public links and move old documents');
+	$access = dol_check_secure_access_document('peppolpeppyrus', $pi->ref . '/' . $pi->peppolid . '.pdf', $pi->entity, $GLOBALS['user']);
+	checkEquals($conf->peppolpeppyrus->multidir_output[$pi->entity] . '/' . $pi->ref . '/' . $pi->peppolid . '.pdf', $access['original_file'], 'file served by Dolibarr for modulepart peppolpeppyrus');
+	$src = file_get_contents(dirname(__DIR__) . '/class/peppolimport.class.php');
+	check(strpos($src, "return \$conf->peppolpeppyrus->multidir_output[\$entity];") !== false, 'documents not stored in the directory served by Dolibarr');
+});
+
+peppolTest('BUG_029_document_access_and_pdf_content', function () {
+	global $db, $conf, $langs;
+	$saved = $GLOBALS['user'];
+	$pi = peppolTestImport('test-' . bin2hex(random_bytes(6)));
+	$pi->ref = 'PIMTEST-' . bin2hex(random_bytes(3));
+	$pi->filename = $pi->peppolid . '.xml';
+	// Only a real PDF is stored
+	checkEquals(-1, $pi->savePDF('<html><script>alert(1)</script></html>'), 'content that is not a PDF stored');
+	check(!is_file(str_replace('.xml', '.pdf', $pi->fullFilename())), 'file written although not a PDF');
+	$r = $pi->savePDF("%PDF-1.4\n%test\n");
+	check(is_file(str_replace('.xml', '.pdf', $pi->fullFilename())), 'real PDF not stored (' . $r . ')');
+	$pdf = str_replace('.xml', '.pdf', $pi->fullFilename());
+	// An old "PDF" that is not a PDF stays where Dolibarr does not serve it
+	$pi2 = peppolTestImport('test-' . bin2hex(random_bytes(6)));
+	$pi2->ref = 'PIMTEST-' . bin2hex(random_bytes(3));
+	dol_mkdir($pi2->legacyDocumentDir());
+	file_put_contents($pi2->legacyDocumentDir() . '/' . $pi2->peppolid . '.pdf', '<html></html>');
+	checkEquals(0, $pi2->moveLegacyDocuments(), 'fake PDF moved');
+
+	// document.php hook
+	$hooks = new ActionsPeppolpeppyrus($db);
+	$admin = peppolTestUser(array());
+	$admin->admin = 1;
+	$reader = peppolTestUser(array('peppolpeppyrus' => array('read' => 1)));
+	$params = array('modulepart' => 'peppolpeppyrus', 'entity' => $conf->entity, 'fullpath_original_file' => $pdf);
+	$o = new stdClass();
+	$a = '';
+	try {
+		$GLOBALS['user'] = $admin;
+		checkEquals(0, $hooks->downloadDocument($params, $o, $a, null), 'allowed download');
+		checkEquals(0, $hooks->downloadDocument(array('modulepart' => 'facture') + $params, $o, $a, null), 'other modulepart must be left to Dolibarr');
+		checkEquals(-1, $hooks->downloadDocument(array('entity' => 999) + $params, $o, $a, null), 'document of another entity');
+		checkEquals(-1, $hooks->downloadDocument(array('entity' => 999, 'modulepart' => 'peppolpeppyrus-sub') + $params, $o, $a, null), 'sub-directory form of the modulepart');
+		$_GET['type'] = 'text/html';
+		checkEquals(-1, $hooks->downloadDocument($params, $o, $a, null), 'forced type');
+		$_GET['type'] = 'application/pdf';
+		checkEquals(0, $hooks->downloadDocument($params, $o, $a, null), 'type of the file itself');
+		unset($_GET['type']);
+		file_put_contents($pdf, '<html></html>');
+		checkEquals(-1, $hooks->downloadDocument($params, $o, $a, null), 'PDF that is not a PDF');
+		file_put_contents($pdf, "%PDF-1.4\n");
+		$GLOBALS['user'] = $reader;
+		checkEquals(-1, $hooks->downloadDocument($params, $o, $a, null), 'user without the right to see incoming documents');
+	} finally {
+		unset($_GET['type']);
+		$GLOBALS['user'] = $saved;
+	}
+	$mod = file_get_contents(dirname(__DIR__) . '/core/modules/modPeppolpeppyrus.class.php');
+	check(preg_match("/'hooks' => array\(.*?'odtgeneration',\s*(\/\/[^\n]*\n\s*)?'document',/s", $mod) === 1, 'hook context document not declared');
+	$src = file_get_contents(dirname(__DIR__) . '/class/peppolimport.class.php');
+	check(strpos($src, "SET filepath = '\" . \$this->db->escape(\$newRel) . \"', share = NULL\"") !== false, 'moved files keep their public link');
+});
+
+// ---------------------------------------------------------------------------------------------
+// BUG-031 API key written in the Dolibarr log (#31)
+// ---------------------------------------------------------------------------------------------
+
+peppolTest('BUG_031_api_key_not_logged', function () {
+	$ap = file_get_contents(dirname(__DIR__) . '/class/ap-peppyrus.class.php');
+	check(strpos($ap, 'getURLContent(') === false, 'Peppyrus API called with getURLContent(), which logs the request headers (API key)');
+	check(strpos($ap, 'json_encode($result)') === false, 'answer of the access point written in the log');
+	check(preg_match("/this->apiRequest\(\\\$url, 'PATCH'/", $ap) === 1, 'the confirmation must be a PATCH');
+	check(strpos($ap, 'return peppolApiRequest($url, $method, $body, $headers);') !== false && substr_count($ap, 'peppolApiRequest(') === 2, 'every request must go through peppolApiRequest()');
+	foreach (array('http://api.peppyrus.be/v1/x', 'https://evil.example/v1/', 'https://api.peppyrus.be.evil.example/', 'https://u:p@api.peppyrus.be/', 'https://api.peppyrus.be:8443/', 'ftp://api.peppyrus.be/') as $url) {
+		$r = peppolApiRequest($url, 'GET', '', array('X-Api-Key: secret'));
+		check($r['curl_error_no'] === -1 && $r['http_code'] === 0, 'URL not refused: ' . $url);
+	}
+	$r = peppolApiRequest('https://api.peppyrus.be/v1/x', 'DELETE');
+	check($r['curl_error_no'] === -1, 'method not refused');
+	$lib = file_get_contents(dirname(__DIR__) . '/lib/peppol.lib.php');
+	check(preg_match('/function peppolApiRequest.*?CURLOPT_FOLLOWLOCATION, false.*?CURLOPT_SSL_VERIFYPEER, true/s', $lib) === 1, 'redirects or certificate check');
+	check(preg_match('/function peppolApiRequest.*?\n}/s', $lib, $m) && strpos($m[0], 'CURLINFO_HEADER_OUT') === false && !preg_match('/dol_syslog\([^;]*(\$headers|\$body|\$url\b|(?<!strlen\()\$ret\[\'content\'\])/', $m[0]), 'request function logs headers, body, URL or content');
+});
+
+// ---------------------------------------------------------------------------------------------
+// BUG-032 fetch from the access point (#32): failed lookup, failed validation, unknown document
+// ---------------------------------------------------------------------------------------------
+
+peppolTest('BUG_032_failed_lookup_is_not_unknown', function () {
+	global $db;
+	dol_include_once('/peppolpeppyrus/class/peppolimport.class.php');
+	$pi = new \custom\peppolpeppyrus\Peppolimport($db);
+	checkEquals(0, $pi->fetch(0, null, 'test-unknown-' . bin2hex(random_bytes(6))), 'unknown Peppol id');
+	$pi = new \custom\peppolpeppyrus\Peppolimport($db);
+	$pi->table_element = 'peppol_peppolimport_does_not_exist';
+	checkEquals(-1, $pi->fetch(0, null, 'test-x'), 'failed query');
+	$known = peppolTestImport('test-' . bin2hex(random_bytes(6)));
+	$pi = new \custom\peppolpeppyrus\Peppolimport($db);
+	check($pi->fetch(0, null, $known->peppolid) > 0 && (int) $pi->id === (int) $known->id, 'known Peppol id not found');
+	$ap = file_get_contents(dirname(__DIR__) . '/class/ap-peppyrus.class.php');
+	check(strpos($ap, '$res = $pi->fetch(0, null, $peppolid);') !== false, 'lookup must use the identifier stored by create()');
+	check(preg_match('/if \(\$res < 0\) \{[^}]*continue;/s', $ap) === 1, 'a failed lookup must skip the document');
+	check(preg_match('/->validate\(\$user\) <= 0\) \{[^}]*continue;/s', $ap) === 1, 'a failed validation must stop before download and confirmation');
+	$imp = file_get_contents(dirname(__DIR__) . '/class/peppolimport.class.php');
+	check(strpos($imp, "if (!\$error && \$this->db->commit()) {") !== false, 'commit of the validation not checked');
+});
+
+/**
+ * Peppyrus access point with a scripted API (no network): list of unconfirmed messages, message content, confirm.
+ */
+function peppolTestFakeAccessPoint(array $messages, $confirmCode = 204)
+{
+	global $db;
+	dol_include_once('/peppolpeppyrus/class/peppolimport.class.php');
+	dol_include_once('/peppolpeppyrus/class/ap-peppyrus.class.php');
+	$ap = new class($db) extends \custom\peppolpeppyrus\Peppyrus {
+		public $messages = array();
+		public $confirmCode = 204;
+		public $calls = array();
+		protected function getApiKey()
+		{
+			return 'test-key';
+		}
+		protected function apiRequest($url, $method = 'GET', $body = '', array $headers = array())
+		{
+			$path = preg_replace('#^https://[^/]+/v1/#', '', $url);
+			$this->calls[] = $method . ' ' . $path;
+			$r = array('content' => '', 'http_code' => 200, 'curl_error_no' => 0, 'curl_error_msg' => '');
+			if ($method === 'GET' && strpos($path, 'message/list') === 0) {
+				$items = array();
+				foreach ($this->messages as $id => $xml) {
+					$items[] = array('id' => $id, 'sender' => '0208:0000000097', 'recipient' => '0208:0000000196');
+				}
+				$r['content'] = json_encode(array('items' => $items));
+			} elseif ($method === 'PATCH' && preg_match('#^message/([^/]+)/confirm$#', $path)) {
+				$r['http_code'] = $this->confirmCode;
+			} elseif ($method === 'GET' && preg_match('#^message/([^/]+)$#', $path, $m) && isset($this->messages[$m[1]])) {
+				$r['content'] = json_encode(array('fileContent' => base64_encode($this->messages[$m[1]])));
+			} else {
+				$r['http_code'] = 404;
+			}
+			return $r;
+		}
+	};
+	$ap->messages = $messages;
+	$ap->confirmCode = $confirmCode;
+	return $ap;
+}
+
+peppolTest('BUG_032_fetch_from_access_point_end_to_end', function () {
+	global $db;
+	$saved = $GLOBALS['user'];
+	$savedEvents = $_SESSION['dol_events'] ?? null;
+	$GLOBALS['user'] = new User($db);
+	$GLOBALS['user']->fetch(1);
+	try {
+		$tag = bin2hex(random_bytes(5));
+		$pdf = "%PDF-1.4\n%test\n";
+		$xml = '<Invoice xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"><cbc:EmbeddedDocumentBinaryObject>' . base64_encode($pdf) . '</cbc:EmbeddedDocumentBinaryObject></Invoice>';
+		$idNew = 'msg-new-' . $tag;
+		$idNoPdf = 'msg-nopdf-' . $tag;
+		$ap = peppolTestFakeAccessPoint(array($idNew => $xml, $idNoPdf => '<Invoice/>'));
+		check($ap->getSupplierInvoicesList() > 0, 'fetch failed');
+
+		// New document: recorded, validated, XML and PDF stored in the module directory, then confirmed
+		$pi = new \custom\peppolpeppyrus\Peppolimport($db);
+		check($pi->fetch(0, null, $idNew) > 0, 'new document not recorded');
+		checkEquals(\custom\peppolpeppyrus\Peppolimport::STATUS_VALIDATED, (int) $pi->status, 'status of the new document');
+		check(strpos($pi->ref, 'PROV') === false, 'reference still provisional: ' . $pi->ref);
+		checkEquals(1, (int) $pi->fk_user_creat, 'author of the document');
+		$file = $pi->fullFilename();
+		checkEquals(\custom\peppolpeppyrus\Peppolimport::documentDir($pi->entity) . '/' . dol_sanitizeFileName($pi->ref) . '/' . $idNew . '.xml', $file, 'path of the XML');
+		checkEquals($xml, (string) @file_get_contents($file), 'stored XML');
+		checkEquals($pdf, (string) @file_get_contents(str_replace('.xml', '.pdf', $file)), 'stored PDF');
+		check(in_array('PATCH message/' . $idNew . '/confirm', $ap->calls, true), 'new document not confirmed');
+		// A document without embedded PDF is stored and confirmed too
+		$pi2 = new \custom\peppolpeppyrus\Peppolimport($db);
+		check($pi2->fetch(0, null, $idNoPdf) > 0 && is_file($pi2->fullFilename()), 'document without PDF not stored');
+		check(in_array('PATCH message/' . $idNoPdf . '/confirm', $ap->calls, true), 'document without PDF not confirmed');
+
+		// Second fetch, the access point still lists them (confirmation lost): nothing imported twice,
+		// nothing downloaded again, the stored documents are confirmed again
+		$r = $db->query("SELECT COUNT(*) as n FROM " . MAIN_DB_PREFIX . "peppol_peppolimport WHERE peppolid IN ('" . $db->escape($idNew) . "', '" . $db->escape($idNoPdf) . "')");
+		checkEquals(2, (int) $db->fetch_object($r)->n, 'rows after the first fetch');
+		$ap->calls = array();
+		$ap->getSupplierInvoicesList();
+		$r = $db->query("SELECT COUNT(*) as n FROM " . MAIN_DB_PREFIX . "peppol_peppolimport WHERE peppolid IN ('" . $db->escape($idNew) . "', '" . $db->escape($idNoPdf) . "')");
+		checkEquals(2, (int) $db->fetch_object($r)->n, 'document imported twice');
+		check(!in_array('GET message/' . $idNew, $ap->calls, true), 'stored document downloaded again');
+		check(in_array('PATCH message/' . $idNew . '/confirm', $ap->calls, true), 'stored but unconfirmed document not confirmed');
+
+		// The stored file disappeared: downloaded again at the next fetch
+		unlink($file);
+		unlink(str_replace('.xml', '.pdf', $file));
+		rmdir(dirname($file));
+		$ap->calls = array();
+		$ap->getSupplierInvoicesList();
+		check(is_file($file), 'missing file not downloaded again');
+
+		// Known as a draft with a file name (its validation failed earlier, for example in the webhook):
+		// validated, stored under its new reference and confirmed
+		$idDraft = 'msg-draft-' . $tag;
+		$draft = peppolTestImport($idDraft);
+		$db->query("UPDATE " . MAIN_DB_PREFIX . "peppol_peppolimport SET filename = '" . $db->escape($idDraft . '.xml') . "' WHERE rowid = " . ((int) $draft->id));
+		$ap->messages = array($idDraft => '<Invoice/>');
+		$ap->calls = array();
+		$ap->getSupplierInvoicesList();
+		$pi4 = new \custom\peppolpeppyrus\Peppolimport($db);
+		check($pi4->fetch(0, null, $idDraft) > 0, 'draft not found');
+		checkEquals(\custom\peppolpeppyrus\Peppolimport::STATUS_VALIDATED, (int) $pi4->status, 'status of the completed draft');
+		check(is_file($pi4->fullFilename()) && strpos($pi4->fullFilename(), 'PROV') === false, 'draft not stored under its new reference');
+		check(in_array('PATCH message/' . $idDraft . '/confirm', $ap->calls, true), 'completed draft not confirmed');
+
+		// Stored documents still listed as unconfirmed: at most 20 confirmed per fetch; after 5 failures, no more tries
+		$many = array();
+		for ($i = 0; $i < 23; $i++) {
+			$many['msg-many-' . $i . '-' . $tag] = '<Invoice/>';
+		}
+		$ap->messages = $many;
+		$ap->confirmCode = 500;
+		$ap->getSupplierInvoicesList();           // stored, confirmations fail
+		$ap->calls = array();
+		$ap->getSupplierInvoicesList();
+		checkEquals(5, count(preg_grep('/^PATCH /', $ap->calls)), 'confirmations tried while the access point fails');
+		$ap->confirmCode = 204;
+		$ap->calls = array();
+		$ap->getSupplierInvoicesList();
+		checkEquals(20, count(preg_grep('/^PATCH /', $ap->calls)), 'late confirmations in one fetch');
+		checkEquals(0, count(preg_grep('/^GET message\/msg-many/', $ap->calls)), 'stored documents downloaded again');
+
+		// The content of the message is not available: recorded, not confirmed, completed at a later fetch
+		$idLate = 'msg-late-' . $tag;
+		$ap->messages = array($idLate => '<Invoice/>');
+		$content = $ap->messages;
+		$ap->messages = array($idLate => null);
+		$ap->calls = array();
+		$ap->getSupplierInvoicesList();
+		check(!in_array('PATCH message/' . $idLate . '/confirm', $ap->calls, true), 'document confirmed although not stored');
+		$ap->messages = $content;
+		$ap->calls = array();
+		$ap->getSupplierInvoicesList();
+		$pi3 = new \custom\peppolpeppyrus\Peppolimport($db);
+		check($pi3->fetch(0, null, $idLate) > 0 && is_file($pi3->fullFilename()), 'incomplete document not completed at the next fetch');
+		check(in_array('PATCH message/' . $idLate . '/confirm', $ap->calls, true), 'completed document not confirmed');
+		$r = $db->query("SELECT COUNT(*) as n FROM " . MAIN_DB_PREFIX . "peppol_peppolimport WHERE peppolid = '" . $db->escape($idLate) . "'");
+		checkEquals(1, (int) $db->fetch_object($r)->n, 'rows of the completed document');
+	} finally {
+		$GLOBALS['user'] = $saved;
+		if ($savedEvents === null) {
+			unset($_SESSION['dol_events']);
+		} else {
+			$_SESSION['dol_events'] = $savedEvents;
+		}
+	}
+});
+
+// ---------------------------------------------------------------------------------------------
+// BUG-003 no file of another module loaded (#3)
+// ---------------------------------------------------------------------------------------------
+
+peppolTest('BUG_003_no_scaninvoices_library_loaded', function () {
+	$imp = file_get_contents(dirname(__DIR__) . '/class/peppolimport.class.php');
+	check(strpos($imp, "dol_include_once('/scaninvoices/lib/scaninvoices.lib.php')") === false, 'loads a file of the ScanInvoices module');
+});
+
 peppolTest('SPEC_022_release_choice_per_channel', function () {
 	$list = array(
 		peppolTestRelease('v2.3.0', false),
@@ -1439,6 +1794,9 @@ $conf->global->FACTURE_RIB_NUMBER = 0;
 $db->begin();
 // Disclaimer records of the tests are kept in the private test folder (#24)
 define('PEPPOL_DISCLAIMER_DIR', $tmpRoot . '/disclaimer');
+// Documents of incoming invoices written by the tests (#29)
+define('PEPPOL_IMPORT_DOCUMENT_DIR', $tmpRoot . '/peppolpeppyrus');
+define('PEPPOL_IMPORT_LEGACY_DIR', $tmpRoot . '/peppol');
 // The other tests describe the behaviour once the disclaimer is accepted (#24)
 peppolTestSetDisclaimer(json_encode(array('version' => PEPPOL_DISCLAIMER_VERSION, 'user_id' => 1, 'login' => 'test', 'date' => 1)));
 

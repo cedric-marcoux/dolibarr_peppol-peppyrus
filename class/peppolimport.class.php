@@ -16,8 +16,6 @@ require_once DOL_DOCUMENT_ROOT . '/core/lib/security2.lib.php';
 
 use Sabre\DAV\Client;
 
-// require_once __DIR__.'/../lib/scaninvoices.lib.php';
-dol_include_once('/scaninvoices/lib/scaninvoices.lib.php');
 
 /**
  * Class for Peppolimport
@@ -221,9 +219,8 @@ class Peppolimport extends \CommonObject
 		if (empty(getDolGlobalString('MAIN_SHOW_TECHNICAL_ID')) && isset($this->fields['rowid'])) {
 			$this->fields['rowid']['visible'] = 0;
 		}
-		if (empty($conf->multicompany->enabled) && isset($this->fields['entity'])) {
-			$this->fields['entity']['enabled'] = 0;
-		}
+		// The entity field is always kept (also without Multicompany): it is loaded by fetch() and the access
+		// checks compare it with the entities of the user (#28)
 
 		// Example to show how to set values of fields definition dynamically
 		/*if ($user->rights->peppolpeppyrus->read) {
@@ -266,19 +263,30 @@ class Peppolimport extends \CommonObject
 	 */
 	public function create(\User $user, $notrigger = false)
 	{
+		global $conf;
+
 		dol_syslog("Peppol::Peppolimport: create status is : " . $this->status);
 		if (null === $this->status) {
 			dol_syslog("Peppol::Peppolimport: create status is null -> set to Draft");
 			$this->status = self::STATUS_DRAFT;
 		}
 
-		dol_syslog("Peppol::Peppolimport: create object : " . json_encode($this));
 		if (null === $this->peppolid) {
 			return -2;
 		}
+		// Documents belong to the current entity (#28)
+		if (empty($this->entity)) {
+			$this->entity = (int) $conf->entity;
+		}
 
 		/** @phpstan-ignore-next-line */
-		return $this->createCommon($user, $notrigger);
+		$result = $this->createCommon($user, $notrigger);
+		// Dolibarr (19 at least) stores the author without setting it on the object: a later update() of the same
+		// object then failed on the author foreign key, so the XML was written but neither indexed nor its PDF extracted
+		if ($result > 0 && empty($this->fk_user_creat)) {
+			$this->fk_user_creat = $user->id;
+		}
+		return $result;
 	}
 
 	/**
@@ -401,12 +409,18 @@ class Peppolimport extends \CommonObject
 			$sql .= " AND t.peppolid='" . $this->db->escape($peppolid) . "'";
 
 			$resql = $this->db->query($sql);
-			if ($resql) {
-				$obj = $this->db->fetch_object($resql);
-				if (isset($obj->rowid)) {
-					$id = $obj->rowid;
-				}
+			if (!$resql) {
+				// A failed query is not "unknown": the fetch from the access point would import the document twice
+				$this->error = $this->db->lasterror();
+				dol_syslog(__METHOD__ . ' ' . $this->error, LOG_ERR);
+				return -1;
 			}
+			$obj = $this->db->fetch_object($resql);
+			$this->db->free($resql);
+			if (!isset($obj->rowid)) {
+				return 0;
+			}
+			$id = (int) $obj->rowid;
 		}
 
 		$result = $this->fetchCommon($id, $ref);
@@ -543,7 +557,7 @@ class Peppolimport extends \CommonObject
 			dol_delete_file(str_replace('.xml', '.jpg', $fullfilename));
 		}
 
-		$base = DOL_DATA_ROOT . '/peppol/';
+		$base = self::documentDir($this->entity) . '/';
 		$dirpath = dirname($fullfilename);
 		if ($dirpath != $base) {
 			dol_delete_dir($dirpath);
@@ -694,13 +708,16 @@ class Peppolimport extends \CommonObject
 			$this->status = self::STATUS_VALIDATED;
 		}
 
-		if (!$error) {
-			$this->db->commit();
+		// The result of the commit is checked: a failed commit is a failed validation
+		if (!$error && $this->db->commit()) {
 			return 1;
-		} else {
-			$this->db->rollback();
-			return -1;
 		}
+		if (!$error) {
+			$this->error = $this->db->lasterror();
+			dol_syslog(__METHOD__ . ' commit failed: ' . $this->error, LOG_ERR);
+		}
+		$this->db->rollback();
+		return -1;
 	}
 
 
@@ -1169,21 +1186,160 @@ class Peppolimport extends \CommonObject
 	}
 
 	/**
-	 * return full file name : database store only filename
-	 * and full file path is made from id and local setup
+	 * Directory of the documents received for an entity: the document directory of the module
+	 * (documents/peppolpeppyrus, or documents/<entity>/peppolpeppyrus), the one Dolibarr serves with
+	 * modulepart=peppolpeppyrus (#29).
 	 *
-	 * @return  [type]  [return description]
+	 * @param  int    $entity Entity (0 = current entity)
+	 * @return string         Directory, without trailing slash
+	 */
+	public static function documentDir($entity = 0)
+	{
+		global $conf;
+		$entity = (int) ($entity > 0 ? $entity : $conf->entity);
+		if (defined('PEPPOL_IMPORT_DOCUMENT_DIR')) {
+			// Tests only: a private temporary folder
+			return PEPPOL_IMPORT_DOCUMENT_DIR . '/' . $entity;
+		}
+		if (!empty($conf->peppolpeppyrus->multidir_output[$entity])) {
+			return $conf->peppolpeppyrus->multidir_output[$entity];
+		}
+		return ($entity > 1 ? DOL_DATA_ROOT . '/' . $entity : DOL_DATA_ROOT) . '/peppolpeppyrus';
+	}
+
+	/**
+	 * Directory where versions before 2.3.2 stored the documents of this import (documents/peppol/<ref>,
+	 * for every entity), not served by Dolibarr.
+	 *
+	 * @return string
+	 */
+	public function legacyDocumentDir()
+	{
+		if (defined('PEPPOL_IMPORT_LEGACY_DIR')) {
+			return PEPPOL_IMPORT_LEGACY_DIR . '/' . dol_sanitizeFileName($this->ref);
+		}
+		return DOL_DATA_ROOT . '/peppol/' . dol_sanitizeFileName($this->ref);
+	}
+
+	/**
+	 * Move the files of this import (XML, PDF, image named after the Peppol id) from the directory of
+	 * versions before 2.3.2 to the document directory of the module, and update their index (#29).
+	 * An existing file is never overwritten: the old file is then kept where it is.
+	 *
+	 * @return int Number of files moved, -1 on error
+	 */
+	public function moveLegacyDocuments()
+	{
+		if (empty($this->ref) || empty($this->peppolid)) {
+			return 0;
+		}
+		$old = $this->legacyDocumentDir();
+		if (!is_dir($old) || is_link($old)) {
+			return 0;
+		}
+		$base = dol_sanitizeFileName($this->peppolid);
+		$new = self::documentDir($this->entity) . '/' . dol_sanitizeFileName($this->ref);
+		$moved = 0;
+		$error = 0;
+		foreach (scandir($old) as $name) {
+			$from = $old . '/' . $name;
+			// Only the files of this import (two entities could share the old directory)
+			if ($name === '.' || $name === '..' || strpos($name, $base . '.') !== 0 || !is_file($from) || is_link($from)) {
+				continue;
+			}
+			$to = $new . '/' . $name;
+			// A "PDF" that is not a PDF (content sent by the sender) is not moved where Dolibarr serves it
+			if (preg_match('/\.pdf$/i', $name) && file_get_contents($from, false, null, 0, 5) !== '%PDF-') {
+				dol_syslog(__METHOD__ . ' kept ' . $name . ': not a PDF', LOG_WARNING);
+				continue;
+			}
+			if (file_exists($to)) {
+				dol_syslog(__METHOD__ . ' kept ' . $name . ': already present in the new directory', LOG_WARNING);
+				continue;
+			}
+			if (dol_mkdir($new) < 0 || !@rename($from, $to)) {
+				dol_syslog(__METHOD__ . ' could not move ' . $name, LOG_ERR);
+				$error++;
+				continue;
+			}
+			$moved++;
+			// Index of the file (llx_ecm_files): same file, new directory
+			$oldRel = trim(preg_replace('/^' . preg_quote(DOL_DATA_ROOT, '/') . '/', '', $old), '/');
+			$newRel = trim(preg_replace('/^' . preg_quote(DOL_DATA_ROOT, '/') . '/', '', $new), '/');
+			// No public share link: versions before 2.3.2 created one for the PDF (#29)
+			$sql = "UPDATE " . MAIN_DB_PREFIX . "ecm_files SET filepath = '" . $this->db->escape($newRel) . "', share = NULL";
+			$sql .= " WHERE filepath = '" . $this->db->escape($oldRel) . "' AND filename = '" . $this->db->escape($name) . "'";
+			$sql .= " AND entity = " . ((int) $this->entity);
+			if (!$this->db->query($sql)) {
+				dol_syslog(__METHOD__ . ' index not updated: ' . $this->db->lasterror(), LOG_ERR);
+			}
+		}
+		// Remove the old directory once empty
+		if (count(scandir($old)) == 2) {
+			@rmdir($old);
+		}
+		return $error ? -1 : $moved;
+	}
+
+	/**
+	 * Move the documents of every import (all entities) from the directory of versions before 2.3.2 (#29).
+	 *
+	 * @param  DoliDB $db Database
+	 * @return int        Number of files moved, -1 if a file could not be moved
+	 */
+	public static function migrateLegacyDocuments($db)
+	{
+		$legacyRoot = defined('PEPPOL_IMPORT_LEGACY_DIR') ? PEPPOL_IMPORT_LEGACY_DIR : DOL_DATA_ROOT . '/peppol';
+		if (!is_dir($legacyRoot)) {
+			return 0;
+		}
+		$resql = $db->query("SELECT rowid, ref, peppolid, entity FROM " . MAIN_DB_PREFIX . "peppol_peppolimport");
+		if (!$resql) {
+			dol_syslog(__METHOD__ . ' ' . $db->lasterror(), LOG_ERR);
+			return -1;
+		}
+		$moved = 0;
+		$error = 0;
+		while ($obj = $db->fetch_object($resql)) {
+			$pi = new self($db);
+			$pi->id = (int) $obj->rowid;
+			$pi->ref = $obj->ref;
+			$pi->peppolid = $obj->peppolid;
+			$pi->entity = (int) $obj->entity;
+			$r = $pi->moveLegacyDocuments();
+			if ($r < 0) {
+				$error++;
+			} else {
+				$moved += $r;
+			}
+		}
+		$db->free($resql);
+		return $error ? -1 : $moved;
+	}
+
+	/**
+	 * Full path of the XML file of this import (the database stores only the file name).
+	 * Files still in the directory of versions before 2.3.2 are moved first (#29).
+	 *
+	 * @return string Path, '' when the Peppol id is unknown
 	 */
 	public function fullFilename()
 	{
 		$ret = "";
 		if (!empty($this->peppolid)) {
-			$completefilepath = DOL_DATA_ROOT . '/peppol/' . dol_sanitizeFileName($this->ref);
+			$completefilepath = self::documentDir($this->entity) . '/' . dol_sanitizeFileName($this->ref);
 			if (empty($this->filename)) {
 				$filename = dol_sanitizeFileName($this->peppolid) . ".xml";
 				$res = dol_mkdir($completefilepath);
 				if ($res >= 0) {
 					$this->filename = $filename;
+				}
+			} elseif (!file_exists($completefilepath . '/' . $this->filename)) {
+				$this->moveLegacyDocuments();
+				$legacy = $this->legacyDocumentDir() . '/' . $this->filename;
+				if (!file_exists($completefilepath . '/' . $this->filename) && file_exists($legacy)) {
+					// Not movable (for example a file with the same name already exists): read it where it is
+					return $legacy;
 				}
 			}
 			$ret = $completefilepath . '/' . $this->filename;
@@ -1203,13 +1359,13 @@ class Peppolimport extends \CommonObject
 
 	public function setValue($key, $value)
 	{
-		dol_syslog("PeppolImport set " . $key . ", value=" . $value);
+		dol_syslog("PeppolImport set " . $key);
 		$this->{$key} = $value;
 	}
 
 	public function setValues($array)
 	{
-		dol_syslog("PeppolImport setvalues " . json_encode($array));
+		dol_syslog("PeppolImport setvalues " . implode(',', array_keys($array)));
 		foreach ($array as $key => $value) {
 			$this->{$key} = $value;
 		}
@@ -1221,7 +1377,8 @@ class Peppolimport extends \CommonObject
 		$ret = -1;
 		$completefilename = $this->fullFilename();
 		dol_syslog("Peppol: save XML file to " . $completefilename);
-		if ($fp = fopen($completefilename, 'w')) {
+		// The directory may not exist yet (reference changed by validate() after the file name was set)
+		if ($completefilename !== '' && dol_mkdir(dirname($completefilename)) >= 0 && $fp = fopen($completefilename, 'w')) {
 			fwrite($fp, $xml);
 			fclose($fp);
 			$retupdate = $this->update($user);
@@ -1243,9 +1400,14 @@ class Peppolimport extends \CommonObject
 	{
 		global $user;
 		$ret = -1;
+		// Only a real PDF is stored (the content comes from the sender and is served by Dolibarr) (#29)
+		if (substr((string) $pdf, 0, 5) !== '%PDF-') {
+			dol_syslog("Peppol: the document embedded in the XML is not a PDF, not stored", LOG_WARNING);
+			return -1;
+		}
 		$completefilename = str_replace(".xml", ".pdf", $this->fullFilename());
 		dol_syslog("Peppol: save PDF file to " . $completefilename);
-		if ($fp = fopen($completefilename, 'w')) {
+		if ($completefilename !== '' && dol_mkdir(dirname($completefilename)) >= 0 && $fp = fopen($completefilename, 'w')) {
 			fwrite($fp, $pdf);
 			fclose($fp);
 			$ret = $this->indexFile($completefilename, 0);

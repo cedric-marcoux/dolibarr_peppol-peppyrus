@@ -62,7 +62,7 @@ function peppolGetIdentifierSchemeFromVatNumber($vatNumber)
 	$csvFile = __DIR__ . "/PeppolCodeLists-ParticipantIdentifierSchemesv7.5.csv";
 
 	if (($handle = fopen($csvFile, "r")) !== false) {
-		while (($data = fgetcsv($handle, 1024, ";")) !== false) {
+		while (($data = fgetcsv($handle, 1024, ";", '"', "\\")) !== false) {
 			if ($data[0] == $search) {
 				$res = $data[1];
 				break;
@@ -86,6 +86,76 @@ function peppolAmountToFloat($str)
 	$number = preg_replace('/[^-?\d.,]+/', '', $str);
 	$ret = number_format($number, 2, '.', '');
 	dol_syslog(" peppol clean amount as float $str -> $ret");
+	return $ret;
+}
+
+/**
+ * HTTPS request to the Peppyrus API. Replaces getURLContent() of Dolibarr, which writes the request headers,
+ * and so the API key, in the Dolibarr log, and which sends a PATCH as a GET before Dolibarr 22.
+ * Only the Peppyrus API hosts, HTTPS only, no redirects; the log holds the method, the host, the HTTP code
+ * and the size of the answer, never headers, parameters or content.
+ *
+ * @param  string   $url     URL (https://api.peppyrus.be/... or https://api.test.peppyrus.be/...)
+ * @param  string   $method  GET, POST or PATCH
+ * @param  string   $body    Body of a POST or PATCH
+ * @param  string[] $headers Headers, as 'Name: value'
+ * @param  int      $timeout Timeout in seconds
+ * @return array             Same keys as getURLContent(): content, http_code, curl_error_no, curl_error_msg
+ */
+function peppolApiRequest($url, $method = 'GET', $body = '', array $headers = array(), $timeout = 30)
+{
+	$ret = array('content' => '', 'http_code' => 0, 'curl_error_no' => 0, 'curl_error_msg' => '');
+	$parts = parse_url((string) $url);
+	$host = is_array($parts) && isset($parts['host']) ? strtolower($parts['host']) : '';
+	if (!is_array($parts) || strtolower($parts['scheme'] ?? '') !== 'https' || !in_array($host, array('api.peppyrus.be', 'api.test.peppyrus.be'), true)
+		|| isset($parts['user']) || isset($parts['pass']) || (isset($parts['port']) && (int) $parts['port'] !== 443)) {
+		$ret['curl_error_no'] = -1;
+		$ret['curl_error_msg'] = 'URL not allowed for the Peppyrus API';
+		dol_syslog('peppolApiRequest refused a URL that is not the Peppyrus API', LOG_ERR);
+		return $ret;
+	}
+	$method = strtoupper($method);
+	if (!in_array($method, array('GET', 'POST', 'PATCH'), true)) {
+		$ret['curl_error_no'] = -1;
+		$ret['curl_error_msg'] = 'Method not allowed';
+		return $ret;
+	}
+	if (!function_exists('curl_init')) {
+		$ret['curl_error_no'] = -1;
+		$ret['curl_error_msg'] = 'PHP curl extension missing';
+		return $ret;
+	}
+	$ch = curl_init($url);
+	curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+	curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+	curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+	curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+	curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+	curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, min(10, (int) $timeout));
+	curl_setopt($ch, CURLOPT_TIMEOUT, (int) $timeout);
+	curl_setopt($ch, CURLOPT_USERAGENT, 'Dolibarr-peppolpeppyrus');
+	curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+	if ($method === 'POST') {
+		curl_setopt($ch, CURLOPT_POST, true);
+		curl_setopt($ch, CURLOPT_POSTFIELDS, (string) $body);
+	} elseif ($method === 'PATCH') {
+		curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PATCH');
+		curl_setopt($ch, CURLOPT_POSTFIELDS, (string) $body);
+	}
+	// Proxy of the Dolibarr setup, as getURLContent()
+	if (getDolGlobalString('MAIN_PROXY_USE') && getDolGlobalString('MAIN_PROXY_HOST')) {
+		curl_setopt($ch, CURLOPT_PROXY, getDolGlobalString('MAIN_PROXY_HOST') . ':' . getDolGlobalString('MAIN_PROXY_PORT'));
+		if (getDolGlobalString('MAIN_PROXY_USER')) {
+			curl_setopt($ch, CURLOPT_PROXYUSERPWD, getDolGlobalString('MAIN_PROXY_USER') . ':' . getDolGlobalString('MAIN_PROXY_PASS'));
+		}
+	}
+	$content = curl_exec($ch);
+	$ret['curl_error_no'] = curl_errno($ch);
+	$ret['curl_error_msg'] = curl_error($ch);
+	$ret['http_code'] = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+	$ret['content'] = is_string($content) ? $content : '';
+	curl_close($ch);
+	dol_syslog('peppolApiRequest ' . $method . ' ' . $host . ' http=' . $ret['http_code'] . ' size=' . strlen($ret['content']) . ($ret['curl_error_no'] ? ' curl_error=' . $ret['curl_error_no'] : ''));
 	return $ret;
 }
 
@@ -149,7 +219,7 @@ function dolibarrToPeppolMeansCode($search)
 	$csvFile = __DIR__ . "/PeppolUNCL4461.csv";
 
 	if (($handle = fopen($csvFile, "r")) !== false) {
-		while (($data = fgetcsv($handle, 1024, ";")) !== false) {
+		while (($data = fgetcsv($handle, 1024, ";", '"', "\\")) !== false) {
 			if ($data[0] == $search) {
 				$res['code'] = $data[1];
 				$res['label'] = $data[2];

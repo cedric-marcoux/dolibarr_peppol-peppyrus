@@ -110,6 +110,8 @@ class modPeppolpeppyrus extends DolibarrModules
 				'thirdpartycomm',
 				'globalcard',
 				'odtgeneration',
+				// document.php: access to the files of incoming documents (#29)
+				'document',
 				//   'data' => array(
 				//       'hookcontext1',
 				//       'hookcontext2',
@@ -122,7 +124,8 @@ class modPeppolpeppyrus extends DolibarrModules
 
 		// Data directories to create when module is enabled.
 		// Example: this->dirs = array("/peppol/temp","/peppol/subdir");
-		$this->dirs = array("/peppol/temp");
+		// Documents received are kept in the document directory of the module, served by Dolibarr (#29)
+		$this->dirs = array("/peppolpeppyrus/temp");
 
 		// Config pages. Put here list of php page, stored into peppolpeppyrus/admin directory, to use to setup module.
 		$this->config_page_url = array("setup.php@peppolpeppyrus");
@@ -388,6 +391,16 @@ class modPeppolpeppyrus extends DolibarrModules
 		}
 
 		$sql[] = "UPDATE " . MAIN_DB_PREFIX . "extrafields SET label='PeppolSpecificInvoiceID',help='PeppolSpecificInvoiceIDTooltip',list=5 WHERE elementtype='facture' AND name='peppol_id'";
+
+		// Versions before 2.3.2 created a public share link of the PDF of a received document each time its card
+		// was shown: remove these links (#29)
+		$sql[] = "UPDATE " . MAIN_DB_PREFIX . "ecm_files SET share = NULL WHERE src_object_type = 'peppol_peppolimport' AND share IS NOT NULL";
+
+		// Move the received documents from the directory of versions before 2.3.2 (#29)
+		dol_include_once('/peppolpeppyrus/class/peppolimport.class.php');
+		if (\custom\peppolpeppyrus\Peppolimport::migrateLegacyDocuments($this->db) < 0) {
+			dol_syslog(__METHOD__ . ' some received documents could not be moved, they stay readable where they are', LOG_WARNING);
+		}
 
 		dolibarr_set_const($this->db, 'PEPPOL_MODULE_VERSION', $this->version, 'chaine', 0, 'Active module version', $conf->entity);
 		return $this->_init($sql, $options);
